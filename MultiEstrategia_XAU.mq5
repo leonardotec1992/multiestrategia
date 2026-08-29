@@ -33,7 +33,9 @@ input bool   Usar_BreakEven     = true;   // Mover a Break-Even + lock beneficio
 input double BE_Trigger_R     = 1.2;    // Trigger Break-Even (multiplo de la distancia del SL)
 input double BE_Lock_Pts      = 15;     // Puntos garantizados por encima/debajo de la entrada (15 pts = $0.15)
 input bool   Usar_Max_Loss_Dia  = true;   // Detener trading si se supera el maximo de perdida diaria
-input double Max_Perdida_Dia_USD= 15.0;   // Perdida maxima diaria en USD (para cuenta base $1000 / 0.01 lotes)
+input double Max_Perdida_Dia_USD= 15.0;   // Perdida maxima diaria en USD
+input bool   Usar_Max_SL_Seguidos= true;  // Detener trading si se alcanzan 2 Stop Loss seguidos en el dia
+input int    Max_SL_Seguidos_Dia= 2;      // Numero de SL seguidos para pausar operaciones hasta mañana
 
 input string _mtf = "===== FILTRO TENDENCIA H1 =====";
 input bool   Usar_Filtro_H1  = true;    // Medir tendencia en H1 para validar entradas en M5
@@ -47,12 +49,12 @@ input int    Trend_Donchian  = 20;      // Periodo Canal Donchian (velas)
 input string _t2 = "===== 2) ORB (Rango de Apertura) =====";
 input bool   Usar_ORB        = true;
 input int    ORB_Hora_Inicio = 8;       // Hora de apertura de la sesion (Local / Broker)
-input int    ORB_Rango_Min   = 60;      // Duracion del rango de apertura (minutos)
+input int    ORB_Rango_Min   = 30;      // Duracion optimizada del rango de apertura (30 minutos)
 input double ORB_Buffer_Pts  = 10;      // Puntos extra de filtro de ruptura (10 pts = $0.10)
 input int    ORB_Max_Horas   = 12;      // Ventana max de operacion tras el rango
 
 input string _t3 = "===== 3) MOMENTUM (ADX + RSI) =====";
-input bool   Usar_Momentum   = true;
+input bool   Usar_Momentum   = false;   // Desactivado por auditoria (elimina ruido y mejora rentabilidad)
 input int    Mom_ADX_Periodo = 14;
 input double Mom_ADX_Min     = 25.0;    // ADX minimo para confirmar fuerza
 input int    RSI_Periodo     = 14;      // Periodo RSI
@@ -169,10 +171,34 @@ double GetDailyPnL()
    return pnl;
 }
 
+int GetDailyConsecutiveSL()
+{
+   int consecutiveSL = 0;
+   datetime d0 = StringToTime(TimeToString(TimeCurrent(), TIME_DATE));
+   if(!HistorySelect(d0, TimeCurrent() + 60)) return 0;
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
+   {
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk == 0) continue;
+      if(HistoryDealGetString(tk, DEAL_SYMBOL) != _Symbol) continue;
+      if(HistoryDealGetInteger(tk, DEAL_ENTRY) != DEAL_ENTRY_OUT) continue;
+      long reason = HistoryDealGetInteger(tk, DEAL_REASON);
+      if(reason == DEAL_REASON_SL)
+         consecutiveSL++;
+      else if(reason == DEAL_REASON_TP)
+         consecutiveSL = 0;
+   }
+   return consecutiveSL;
+}
+
 bool CircuitBreakerTriggered()
 {
-   if(!Usar_Max_Loss_Dia) return false;
-   return (GetDailyPnL() <= -Max_Perdida_Dia_USD);
+   if(Usar_Max_Loss_Dia && GetDailyPnL() <= -Max_Perdida_Dia_USD)
+      return true;
+   if(Usar_Max_SL_Seguidos && GetDailyConsecutiveSL() >= Max_SL_Seguidos_Dia)
+      return true;
+   return false;
 }
 
 bool HasPos(long magic)

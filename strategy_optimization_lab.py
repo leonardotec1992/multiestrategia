@@ -16,6 +16,7 @@ def load_data():
     df_h1['EMA_100'] = ta.trend.ema_indicator(df_h1['Close'], window=100)
     df_h1['EMA_200'] = ta.trend.ema_indicator(df_h1['Close'], window=200)
     df_h1['ATR'] = ta.volatility.average_true_range(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
+    df_h1['ATR_SMA'] = df_h1['ATR'].rolling(50).mean()
     df_h1['RSI'] = ta.momentum.rsi(df_h1['Close'], window=14)
     df_h1['ADX'] = ta.trend.adx(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
     df_h1['DI_Plus'] = ta.trend.adx_pos(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
@@ -31,10 +32,13 @@ def load_data():
 
     return df_h1
 
-def simulate_optimized_ea(df_h1,
-                          sl_atr_mult=2.5,
-                          tp_r_mult=2.5,
-                          lot_size=0.01):
+def simulate_high_prob_24h(df_h1,
+                           sl_atr_mult=2.5,
+                           tp_r_mult=2.5,
+                           max_consecutive_sl_day=2,
+                           use_24h=True,
+                           adx_min=28.0,
+                           lot_size=0.01):
 
     spread = 0.30 # 30 points = $0.30
     comm_per_oz = 0.07 # $7/lot = $0.07/oz
@@ -45,8 +49,7 @@ def simulate_optimized_ea(df_h1,
     trades = []
     open_pos = []
     daily_pnl = {}
-
-    allow_hours = [8,9,10,11,12,13,14,15,16,17,18,19,20]
+    daily_consecutive_sl = {}
 
     for i in range(1, len(df_h1)):
         row = df_h1.iloc[i]
@@ -56,15 +59,25 @@ def simulate_optimized_ea(df_h1,
 
         if date_key not in daily_pnl:
             daily_pnl[date_key] = 0.0
+            daily_consecutive_sl[date_key] = 0
 
-        # Max daily loss limit (Circuit Breaker at 1.5% daily drawdown)
+        # Circuit Breaker 1: Stop for the day if 2 consecutive SLs reached
+        if max_consecutive_sl_day > 0 and daily_consecutive_sl[date_key] >= max_consecutive_sl_day:
+            continue
+
+        # Circuit Breaker 2: Max daily loss limit (1.5%)
         if daily_pnl[date_key] < - (balance * 0.015):
             continue
 
         h, l, c = row['High'], row['Low'], row['Close']
         atr = row['ATR']
+        atr_sma = row['ATR_SMA']
 
         if pd.isna(atr) or atr <= 0:
+            continue
+
+        # Volatility Filter: Avoid dead low volatility periods (< 0.8 * SMA_ATR)
+        if not pd.isna(atr_sma) and atr < 0.8 * atr_sma:
             continue
 
         # 1. Manage open positions
@@ -115,6 +128,12 @@ def simulate_optimized_ea(df_h1,
                 pnl -= (comm_per_oz * oz)
                 balance += pnl
                 daily_pnl[date_key] += pnl
+
+                if reason == 'SL':
+                    daily_consecutive_sl[date_key] += 1
+                else:
+                    daily_consecutive_sl[date_key] = 0
+
                 trades.append({
                     'time': t, 'strat': pos['strat'], 'type': ptype,
                     'entry': entry, 'exit': exit_p, 'pnl': pnl,
@@ -125,60 +144,65 @@ def simulate_optimized_ea(df_h1,
 
         open_pos = still_open
 
-        # 2. Hours filter
-        if row['Hour'] not in allow_hours:
-            continue
-
-        # H1 Trend filter: EMA 20 vs EMA 100
+        # Strong Trend filter: EMA 20 > EMA 100 > EMA 200 for strong alignment
         ef = row['EMA_20']
+        em = row['EMA_50']
         es = row['EMA_100']
-        trend_dir = 1 if ef > es else (-1 if ef < es else 0)
+
+        trend_dir = 0
+        if ef > em > es:
+            trend_dir = 1
+        elif ef < em < es:
+            trend_dir = -1
+
+        if trend_dir == 0:
+            continue
 
         rsi = row['RSI']
         adx = row['ADX']
         pdi = row['DI_Plus']
         mdi = row['DI_Minus']
 
-        # Sub-strategy 1: Pullback to EMA 20
+        # --- High-Probability Sub-strategy 1: Pullback to EMA 20 with RSI Confirmation ---
         if len([p for p in open_pos if p['strat']=='PULLBACK']) == 0:
-            if trend_dir == 1 and l <= ef and c > ef and rsi < 65:
+            if trend_dir == 1 and l <= ef and c > ef and (40 <= rsi <= 62):
                 entry = c + spread
                 sl_dist = atr * sl_atr_mult
                 sl = entry - sl_dist
                 tp = entry + sl_dist * tp_r_mult
                 open_pos.append({'strat': 'PULLBACK', 'type': 'BUY', 'entry_price': entry, 'sl': sl, 'tp': tp})
-            elif trend_dir == -1 and h >= ef and c < ef and rsi > 35:
+            elif trend_dir == -1 and h >= ef and c < ef and (38 <= rsi <= 60):
                 entry = c
                 sl_dist = atr * sl_atr_mult
                 sl = entry + sl_dist
                 tp = entry - sl_dist * tp_r_mult
                 open_pos.append({'strat': 'PULLBACK', 'type': 'SELL', 'entry_price': entry, 'sl': sl, 'tp': tp})
 
-        # Sub-strategy 2: ADX Momentum Breakout
+        # --- High-Probability Sub-strategy 2: Strong Momentum ADX Breakout ---
         if len([p for p in open_pos if p['strat']=='MOMENTUM']) == 0:
-            if adx >= 25.0:
-                if pdi > mdi and trend_dir == 1 and c > prev_row['Close'] and (45 <= rsi <= 65):
+            if adx >= adx_min:
+                if pdi > mdi and trend_dir == 1 and c > prev_row['Close'] and (48 <= rsi <= 65):
                     entry = c + spread
                     sl_dist = atr * sl_atr_mult
                     sl = entry - sl_dist
                     tp = entry + sl_dist * tp_r_mult
                     open_pos.append({'strat': 'MOMENTUM', 'type': 'BUY', 'entry_price': entry, 'sl': sl, 'tp': tp})
-                elif mdi > pdi and trend_dir == -1 and c < prev_row['Close'] and (35 <= rsi <= 55):
+                elif mdi > pdi and trend_dir == -1 and c < prev_row['Close'] and (35 <= rsi <= 52):
                     entry = c
                     sl_dist = atr * sl_atr_mult
                     sl = entry + sl_dist
                     tp = entry - sl_dist * tp_r_mult
                     open_pos.append({'strat': 'MOMENTUM', 'type': 'SELL', 'entry_price': entry, 'sl': sl, 'tp': tp})
 
-        # Sub-strategy 3: Donchian Channel Breakout
+        # --- High-Probability Sub-strategy 3: Donchian Trend Breakout ---
         if len([p for p in open_pos if p['strat']=='TREND']) == 0:
-            if c > row['Donchian_High'] and trend_dir == 1:
+            if c > row['Donchian_High'] and trend_dir == 1 and adx >= 22.0:
                 entry = c + spread
                 sl_dist = atr * sl_atr_mult
                 sl = entry - sl_dist
                 tp = entry + sl_dist * tp_r_mult
                 open_pos.append({'strat': 'TREND', 'type': 'BUY', 'entry_price': entry, 'sl': sl, 'tp': tp})
-            elif c < row['Donchian_Low'] and trend_dir == -1:
+            elif c < row['Donchian_Low'] and trend_dir == -1 and adx >= 22.0:
                 entry = c
                 sl_dist = atr * sl_atr_mult
                 sl = entry + sl_dist
@@ -189,11 +213,11 @@ def simulate_optimized_ea(df_h1,
 
 if __name__ == '__main__':
     df_h1 = load_data()
-    df_trades = simulate_optimized_ea(df_h1)
+    df_trades = simulate_high_prob_24h(df_h1)
     if not df_trades.empty:
         df_trades['month'] = df_trades['time'].dt.to_period('M')
         monthly = df_trades.groupby('month')['pnl'].sum()
-        print("=== OPTIMIZED AUDIT METRICS ===")
+        print("=== HIGH-PROBABILITY 24H AUDIT METRICS ===")
         print("Net Profit ($):", df_trades['pnl'].sum())
         print("Win Rate (%):", (df_trades['pnl'] > 0).mean() * 100)
         print("Total Trades:", len(df_trades))
