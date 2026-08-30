@@ -8,7 +8,7 @@
 //|  con Bandas de Bollinger + RSI Reversal).                         |
 //+------------------------------------------------------------------+
 #property copyright "MultiEstrategia FX Optimizado"
-#property version   "2.40"
+#property version   "2.50"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -631,7 +631,7 @@ void ShowPanel()
    string d1Str = (d1Trend == 1) ? "ALCISTA" : ((d1Trend == -1) ? "BAJISTA" : "NEUTRAL");
    string h1Str = (h1Trend == 1) ? "ALCISTA" : ((h1Trend == -1) ? "BAJISTA" : "NEUTRAL");
 
-   string s="=== MULTI-ESTRATEGIA OPTIMIZADA "+_Symbol+" v2.40 ===\n";
+   string s="=== MULTI-ESTRATEGIA OPTIMIZADA "+_Symbol+" v2.50 ===\n";
    s+="Tendencia D1 (EMA "+(string)Daily_EMA_Fast+"/"+(string)Daily_EMA_Slow+"): " + d1Str + "\n";
    s+="Tendencia H1 (EMA "+(string)H1_EMA_Fast+"/"+(string)H1_EMA_Slow+"): " + h1Str + "\n";
    s+="PnL Hoy: $" + DoubleToString(dailyPnL, 2) + (CircuitBreakerTriggered() ? " [CIRCUIT BREAKER ACTIVADO]" : "") + "\n\n";

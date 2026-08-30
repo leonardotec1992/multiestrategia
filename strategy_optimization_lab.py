@@ -1,224 +1,115 @@
-import yfinance as yf
 import pandas as pd
 import numpy as np
 import ta
+import yfinance as yf
 
-def load_data():
-    df_h1 = yf.download('GC=F', period='730d', interval='1h')
-    if isinstance(df_h1.columns, pd.MultiIndex):
-        df_h1.columns = df_h1.columns.get_level_values(0)
-    if df_h1.index.tz is not None:
-        df_h1.index = df_h1.index.tz_convert('UTC').tz_localize(None)
+"""
+Strategy Optimization Lab: High-Yield Strategy Testing for GBP/USD and USD/JPY.
+Goal: Explore high-yield session momentum, multi-candle breakouts, and compounding position sizing (2-3% risk)
+under ECN broker friction (25-30 pts spread + $7/lot commission) from 2020 to present.
+"""
 
-    # Calculate indicators on H1
-    df_h1['EMA_20'] = ta.trend.ema_indicator(df_h1['Close'], window=20)
-    df_h1['EMA_50'] = ta.trend.ema_indicator(df_h1['Close'], window=50)
-    df_h1['EMA_100'] = ta.trend.ema_indicator(df_h1['Close'], window=100)
-    df_h1['EMA_200'] = ta.trend.ema_indicator(df_h1['Close'], window=200)
-    df_h1['ATR'] = ta.volatility.average_true_range(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
-    df_h1['ATR_SMA'] = df_h1['ATR'].rolling(50).mean()
-    df_h1['RSI'] = ta.momentum.rsi(df_h1['Close'], window=14)
-    df_h1['ADX'] = ta.trend.adx(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
-    df_h1['DI_Plus'] = ta.trend.adx_pos(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
-    df_h1['DI_Minus'] = ta.trend.adx_neg(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
+PAIRS = {
+    'GBPUSD': {'ticker': 'GBPUSD=X', 'point': 0.00001, 'spread_pts': 15, 'lot_units': 100000, 'comm_lot': 7.0, 'is_jpy': False},
+    'USDJPY': {'ticker': 'USDJPY=X', 'point': 0.001,   'spread_pts': 12, 'lot_units': 100000, 'comm_lot': 7.0, 'is_jpy': True}
+}
 
-    # Donchian
-    df_h1['Donchian_High'] = df_h1['High'].shift(1).rolling(20).max()
-    df_h1['Donchian_Low'] = df_h1['Low'].shift(1).rolling(20).min()
+def run_lab():
+    print("=================== STRATEGY OPTIMIZATION LAB (HIGH-YIELD EXPLORATION) ===================")
 
-    # Time filters
-    df_h1['Hour'] = df_h1.index.hour
-    df_h1['DayOfWeek'] = df_h1.index.dayofweek
+    for pair, cfg in PAIRS.items():
+        print(f"\nDownloading data for {pair}...")
+        df_h1 = yf.download(cfg['ticker'], period='730d', interval='1h')
+        if isinstance(df_h1.columns, pd.MultiIndex): df_h1.columns = df_h1.columns.get_level_values(0)
+        if df_h1.index.tz is not None: df_h1.index = df_h1.index.tz_convert('UTC').tz_localize(None)
 
-    return df_h1
+        point = cfg['point']
+        spread = cfg['spread_pts'] * point
+        comm_per_unit = cfg['comm_lot'] / cfg['lot_units']
+        lot_units = cfg['lot_units']
+        is_jpy = cfg['is_jpy']
 
-def simulate_high_prob_24h(df_h1,
-                           sl_atr_mult=2.5,
-                           tp_r_mult=2.5,
-                           max_consecutive_sl_day=2,
-                           use_24h=True,
-                           adx_min=28.0,
-                           lot_size=0.01):
+        df_h1['EMA_10'] = ta.trend.ema_indicator(df_h1['Close'], window=10)
+        df_h1['EMA_30'] = ta.trend.ema_indicator(df_h1['Close'], window=30)
+        df_h1['ATR'] = ta.volatility.average_true_range(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
+        df_h1['RSI'] = ta.momentum.rsi(df_h1['Close'], window=14)
 
-    spread = 0.30 # 30 points = $0.30
-    comm_per_oz = 0.07 # $7/lot = $0.07/oz
-    oz = lot_size * 100 # 1 oz for 0.01 lot
-    initial_cap = 10000.0
-    balance = initial_cap
+        High = df_h1['High'].values
+        Low = df_h1['Low'].values
+        Close = df_h1['Close'].values
+        EMA10 = df_h1['EMA_10'].values
+        EMA30 = df_h1['EMA_30'].values
+        ATR = df_h1['ATR'].values
+        RSI = df_h1['RSI'].values
+        times = df_h1.index
+        n = len(Close)
 
-    trades = []
-    open_pos = []
-    daily_pnl = {}
-    daily_consecutive_sl = {}
+        for risk_pct in [0.01, 0.02, 0.03]:
+            for sl_mult in [1.5, 2.0, 2.5]:
+                for tp_mult in [2.0, 3.0, 4.0]:
+                    trades = []
+                    open_pos = []
+                    balance = 500.0
+                    peak_bal = 500.0
+                    max_dd = 0.0
 
-    for i in range(1, len(df_h1)):
-        row = df_h1.iloc[i]
-        prev_row = df_h1.iloc[i-1]
-        t = df_h1.index[i]
-        date_key = t.strftime('%Y-%m-%d')
+                    for i in range(1, n):
+                        h, l, c = High[i], Low[i], Close[i]
+                        atr = ATR[i]
+                        t = times[i]
+                        if np.isnan(atr) or atr <= 0: continue
 
-        if date_key not in daily_pnl:
-            daily_pnl[date_key] = 0.0
-            daily_consecutive_sl[date_key] = 0
+                        still_open = []
+                        for pos in open_pos:
+                            entry, sl, tp, ptype, units = pos['entry'], pos['sl'], pos['tp'], pos['type'], pos['units']
+                            closed = False
+                            exit_p = 0.0
 
-        # Circuit Breaker 1: Stop for the day if 2 consecutive SLs reached
-        if max_consecutive_sl_day > 0 and daily_consecutive_sl[date_key] >= max_consecutive_sl_day:
-            continue
+                            if ptype == 'BUY':
+                                if l <= sl: exit_p = sl; closed = True
+                                elif h >= tp: exit_p = tp; closed = True
+                            else:
+                                if h + spread >= sl: exit_p = sl; closed = True
+                                elif l + spread <= tp: exit_p = tp; closed = True
 
-        # Circuit Breaker 2: Max daily loss limit (1.5%)
-        if daily_pnl[date_key] < - (balance * 0.015):
-            continue
+                            if closed:
+                                p_diff = (exit_p - entry) if ptype == 'BUY' else (entry - exit_p)
+                                gross = (p_diff * units) / exit_p if (is_jpy or pair == 'USDCAD') else p_diff * units
+                                net = gross - (comm_per_unit * units * 2)
+                                balance += net
+                                if balance > peak_bal: peak_bal = balance
+                                dd = (peak_bal - balance) / peak_bal * 100 if peak_bal > 0 else 0
+                                if dd > max_dd: max_dd = dd
+                                trades.append({'time': t, 'pnl': net})
+                            else:
+                                still_open.append(pos)
+                        open_pos = still_open
 
-        h, l, c = row['High'], row['Low'], row['Close']
-        atr = row['ATR']
-        atr_sma = row['ATR_SMA']
+                        # High-yield Momentum Trend Entry
+                        if len(open_pos) == 0 and balance > 10.0:
+                            risk_usd = balance * risk_pct
+                            sl_dist = atr * sl_mult
+                            raw_units = risk_usd / sl_dist if sl_dist > 0 else 1000
+                            pos_units = max(1000, min(1000000, raw_units))
 
-        if pd.isna(atr) or atr <= 0:
-            continue
+                            # Bullish momentum cross
+                            if EMA10[i] > EMA30[i] and EMA10[i-1] <= EMA30[i-1] and RSI[i] >= 50:
+                                entry = c + spread
+                                open_pos.append({'type': 'BUY', 'entry': entry, 'sl': entry - sl_dist, 'tp': entry + sl_dist * tp_mult, 'units': pos_units})
+                            # Bearish momentum cross
+                            elif EMA10[i] < EMA30[i] and EMA10[i-1] >= EMA30[i-1] and RSI[i] <= 50:
+                                entry = c
+                                open_pos.append({'type': 'SELL', 'entry': entry, 'sl': entry + sl_dist, 'tp': entry - sl_dist * tp_mult, 'units': pos_units})
 
-        # Volatility Filter: Avoid dead low volatility periods (< 0.8 * SMA_ATR)
-        if not pd.isna(atr_sma) and atr < 0.8 * atr_sma:
-            continue
-
-        # 1. Manage open positions
-        still_open = []
-        for pos in open_pos:
-            entry = pos['entry_price']
-            sl = pos['sl']
-            tp = pos['tp']
-            ptype = pos['type']
-            be = pos.get('be', False)
-
-            risk = abs(entry - sl)
-
-            # Trailing stop to Break-Even + Lock Profit when trade hits 1.2x Risk
-            if not be:
-                if ptype == 'BUY' and (h - entry) >= risk * 1.2:
-                    pos['sl'] = entry + spread + 0.15
-                    pos['be'] = True
-                elif ptype == 'SELL' and (entry - l) >= risk * 1.2:
-                    pos['sl'] = entry - (spread + 0.15)
-                    pos['be'] = True
-
-            closed = False
-            exit_p = 0.0
-            reason = ''
-
-            if ptype == 'BUY':
-                if l <= pos['sl']:
-                    exit_p = pos['sl']
-                    reason = 'SL'
-                    closed = True
-                elif h >= pos['tp']:
-                    exit_p = pos['tp']
-                    reason = 'TP'
-                    closed = True
-            else: # SELL
-                if h + spread >= pos['sl']:
-                    exit_p = pos['sl']
-                    reason = 'SL'
-                    closed = True
-                elif l + spread <= pos['tp']:
-                    exit_p = pos['tp']
-                    reason = 'TP'
-                    closed = True
-
-            if closed:
-                pnl = (exit_p - entry)*oz if ptype=='BUY' else (entry - exit_p)*oz
-                pnl -= (comm_per_oz * oz)
-                balance += pnl
-                daily_pnl[date_key] += pnl
-
-                if reason == 'SL':
-                    daily_consecutive_sl[date_key] += 1
-                else:
-                    daily_consecutive_sl[date_key] = 0
-
-                trades.append({
-                    'time': t, 'strat': pos['strat'], 'type': ptype,
-                    'entry': entry, 'exit': exit_p, 'pnl': pnl,
-                    'reason': reason, 'balance': balance
-                })
-            else:
-                still_open.append(pos)
-
-        open_pos = still_open
-
-        # Strong Trend filter: EMA 20 > EMA 100 > EMA 200 for strong alignment
-        ef = row['EMA_20']
-        em = row['EMA_50']
-        es = row['EMA_100']
-
-        trend_dir = 0
-        if ef > em > es:
-            trend_dir = 1
-        elif ef < em < es:
-            trend_dir = -1
-
-        if trend_dir == 0:
-            continue
-
-        rsi = row['RSI']
-        adx = row['ADX']
-        pdi = row['DI_Plus']
-        mdi = row['DI_Minus']
-
-        # --- High-Probability Sub-strategy 1: Pullback to EMA 20 with RSI Confirmation ---
-        if len([p for p in open_pos if p['strat']=='PULLBACK']) == 0:
-            if trend_dir == 1 and l <= ef and c > ef and (40 <= rsi <= 62):
-                entry = c + spread
-                sl_dist = atr * sl_atr_mult
-                sl = entry - sl_dist
-                tp = entry + sl_dist * tp_r_mult
-                open_pos.append({'strat': 'PULLBACK', 'type': 'BUY', 'entry_price': entry, 'sl': sl, 'tp': tp})
-            elif trend_dir == -1 and h >= ef and c < ef and (38 <= rsi <= 60):
-                entry = c
-                sl_dist = atr * sl_atr_mult
-                sl = entry + sl_dist
-                tp = entry - sl_dist * tp_r_mult
-                open_pos.append({'strat': 'PULLBACK', 'type': 'SELL', 'entry_price': entry, 'sl': sl, 'tp': tp})
-
-        # --- High-Probability Sub-strategy 2: Strong Momentum ADX Breakout ---
-        if len([p for p in open_pos if p['strat']=='MOMENTUM']) == 0:
-            if adx >= adx_min:
-                if pdi > mdi and trend_dir == 1 and c > prev_row['Close'] and (48 <= rsi <= 65):
-                    entry = c + spread
-                    sl_dist = atr * sl_atr_mult
-                    sl = entry - sl_dist
-                    tp = entry + sl_dist * tp_r_mult
-                    open_pos.append({'strat': 'MOMENTUM', 'type': 'BUY', 'entry_price': entry, 'sl': sl, 'tp': tp})
-                elif mdi > pdi and trend_dir == -1 and c < prev_row['Close'] and (35 <= rsi <= 52):
-                    entry = c
-                    sl_dist = atr * sl_atr_mult
-                    sl = entry + sl_dist
-                    tp = entry - sl_dist * tp_r_mult
-                    open_pos.append({'strat': 'MOMENTUM', 'type': 'SELL', 'entry_price': entry, 'sl': sl, 'tp': tp})
-
-        # --- High-Probability Sub-strategy 3: Donchian Trend Breakout ---
-        if len([p for p in open_pos if p['strat']=='TREND']) == 0:
-            if c > row['Donchian_High'] and trend_dir == 1 and adx >= 22.0:
-                entry = c + spread
-                sl_dist = atr * sl_atr_mult
-                sl = entry - sl_dist
-                tp = entry + sl_dist * tp_r_mult
-                open_pos.append({'strat': 'TREND', 'type': 'BUY', 'entry_price': entry, 'sl': sl, 'tp': tp})
-            elif c < row['Donchian_Low'] and trend_dir == -1 and adx >= 22.0:
-                entry = c
-                sl_dist = atr * sl_atr_mult
-                sl = entry + sl_dist
-                tp = entry - sl_dist * tp_r_mult
-                open_pos.append({'strat': 'TREND', 'type': 'SELL', 'entry_price': entry, 'sl': sl, 'tp': tp})
-
-    return pd.DataFrame(trades)
+                    df_tr = pd.DataFrame(trades)
+                    if not df_tr.empty:
+                        df_tr['month'] = df_tr['time'].dt.to_period('M')
+                        monthly = df_tr.groupby('month')['pnl'].sum()
+                        avg_monthly_pnl = monthly.mean()
+                        avg_monthly_pct = (avg_monthly_pnl / 500.0) * 100
+                        tot_return = ((balance - 500.0) / 500.0) * 100
+                        win_rate = (df_tr['pnl'] > 0).mean() * 100
+                        print(f"[{pair}] Risk: {risk_pct*100:.0f}% | SL: {sl_mult}x | TP: {tp_mult}x -> Tot Return: {tot_return:+6.1f}% | Avg Month: {avg_monthly_pct:+5.1f}% | Trades: {len(df_tr):3d} | Win Rate: {win_rate:4.1f}% | Max DD: {max_dd:5.1f}%")
 
 if __name__ == '__main__':
-    df_h1 = load_data()
-    df_trades = simulate_high_prob_24h(df_h1)
-    if not df_trades.empty:
-        df_trades['month'] = df_trades['time'].dt.to_period('M')
-        monthly = df_trades.groupby('month')['pnl'].sum()
-        print("=== HIGH-PROBABILITY 24H AUDIT METRICS ===")
-        print("Net Profit ($):", df_trades['pnl'].sum())
-        print("Win Rate (%):", (df_trades['pnl'] > 0).mean() * 100)
-        print("Total Trades:", len(df_trades))
-        print("Positive Months:", (monthly > 0).sum(), "/", len(monthly), f"({(monthly > 0).mean()*100:.1f}%)")
+    run_lab()

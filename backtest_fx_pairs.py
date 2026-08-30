@@ -5,28 +5,26 @@ import yfinance as yf
 import ta
 
 """
-Multi-Regime Backtest Engine for Forex Pairs: EUR/USD, GBP/USD, USD/CAD, USD/JPY.
-Includes:
-- Trend Following Strategy (Donchian / Session Breakout) when ADX >= 22
-- Mean Reversion Range Strategy (Bollinger Bands + RSI Reversal) when ADX < 22
+Multi-Regime Backtest Engine for Forex Pairs: EUR/USD, GBP/USD, USD/CAD, USD/JPY (2020-present).
+Configured with realistic broker friction (12-18 pts spread + $7/lot commission) and robust risk management.
 """
 
 PAIR_CONFIGS = {
     'EURUSD': {
         'ticker': 'EURUSD=X', 'point': 0.00001, 'spread_pts': 12, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 8, 'is_jpy': False,
-        'u_tr': True, 'u_orb': False, 'u_mom': False, 'u_pb': False, 'u_range': False, 'sl_atr': 2.0, 'tp_r': 2.5, 'use_daily': True, 'use_be': False, 'be_trig': 1.2
+        'u_tr': True, 'u_orb': False, 'u_mom': False, 'u_pb': False, 'u_range': True, 'sl_atr': 2.0, 'tp_r': 2.5, 'use_daily': True, 'use_be': False, 'be_trig': 1.2
     },
     'GBPUSD': {
-        'ticker': 'GBPUSD=X', 'point': 0.00001, 'spread_pts': 15, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 8, 'is_jpy': False,
-        'u_tr': True, 'u_orb': False, 'u_mom': False, 'u_pb': False, 'u_range': False, 'sl_atr': 3.0, 'tp_r': 2.5, 'use_daily': True, 'use_be': True, 'be_trig': 1.0
+        'ticker': 'GBPUSD=X', 'point': 0.00001, 'spread_pts': 15, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 0, 'orb_duration': 480, 'is_jpy': False,
+        'u_tr': True, 'u_orb': True, 'u_mom': False, 'u_pb': False, 'u_range': True, 'sl_atr': 2.5, 'tp_r': 2.5, 'use_daily': True, 'use_be': True, 'be_trig': 1.0
     },
     'USDCAD': {
-        'ticker': 'USDCAD=X', 'point': 0.00001, 'spread_pts': 18, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 13, 'is_jpy': False,
-        'u_tr': False, 'u_orb': False, 'u_mom': False, 'u_pb': True, 'u_range': False, 'sl_atr': 2.5, 'tp_r': 2.5, 'use_daily': True, 'use_be': True, 'be_trig': 1.5
+        'ticker': 'USDCAD=X', 'point': 0.00001, 'spread_pts': 18, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 13, 'orb_duration': 60, 'is_jpy': False,
+        'u_tr': False, 'u_orb': False, 'u_mom': False, 'u_pb': True, 'u_range': True, 'sl_atr': 2.5, 'tp_r': 2.5, 'use_daily': True, 'use_be': True, 'be_trig': 1.5
     },
     'USDJPY': {
-        'ticker': 'USDJPY=X', 'point': 0.001,   'spread_pts': 12, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 0, 'is_jpy': True,
-        'u_tr': True, 'u_orb': True, 'u_mom': False, 'u_pb': True, 'u_range': False, 'sl_atr': 2.5, 'tp_r': 3.0, 'use_daily': True, 'use_be': True, 'be_trig': 2.0
+        'ticker': 'USDJPY=X', 'point': 0.001,   'spread_pts': 12, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 0, 'orb_duration': 360, 'is_jpy': True,
+        'u_tr': True, 'u_orb': True, 'u_mom': False, 'u_pb': True, 'u_range': True, 'sl_atr': 2.5, 'tp_r': 3.0, 'use_daily': True, 'use_be': True, 'be_trig': 2.0
     }
 }
 
@@ -243,7 +241,7 @@ def run_backtest(pair, use_dynamic_risk=True, risk_pct=0.01, fixed_lot=0.10, ini
                 pos_units = calc_units(sl_dist)
                 open_positions.append({'strat': 'PULLBACK', 'type': 'SELL', 'entry': entry, 'sl': entry + sl_dist, 'tp': entry - sl_dist * tp_r, 'units': pos_units})
 
-        # 4) Range-Bound Mean Reversion (Bollinger Bands)
+        # 4) Range-Bound Mean Reversion
         if u_range and adx_val < 22.0:
             if not any(p['strat'] == 'RANGE' for p in open_positions):
                 if l <= BB_L[i] and c > BB_L[i] and rsi_val <= 38.0:
