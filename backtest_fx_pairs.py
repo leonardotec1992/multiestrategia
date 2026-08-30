@@ -5,30 +5,28 @@ import yfinance as yf
 import ta
 
 """
-Optimized Backtest Engine for Forex Pairs: EUR/USD, GBP/USD, USD/CAD, USD/JPY (2020-present).
-Configured with specific optimal strategy profiles and dynamic risk-based lot sizing (1% risk per trade):
-- EURUSD: Donchian Trend Breakout (SL 2.0x ATR, TP 2.5x SL)
-- GBPUSD: Donchian Trend Breakout (SL 3.0x ATR, TP 2.5x SL, BE 1.0x)
-- USDCAD: EMA Pullback (SL 2.5x ATR, TP 2.5x SL, BE 1.5x)
-- USDJPY: Multi-Strategy (Trend + ORB + Pullback, SL 2.5x ATR, TP 3.0x SL, BE 2.0x)
+Multi-Regime Backtest Engine for Forex Pairs: EUR/USD, GBP/USD, USD/CAD, USD/JPY.
+Includes:
+- Trend Following Strategy (Donchian / Session Breakout) when ADX >= 22
+- Mean Reversion Range Strategy (Bollinger Bands + RSI Reversal) when ADX < 22
 """
 
 PAIR_CONFIGS = {
     'EURUSD': {
         'ticker': 'EURUSD=X', 'point': 0.00001, 'spread_pts': 12, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 8, 'is_jpy': False,
-        'u_tr': True, 'u_orb': False, 'u_mom': False, 'u_pb': False, 'sl_atr': 2.0, 'tp_r': 2.5, 'use_daily': True, 'use_be': False, 'be_trig': 1.2
+        'u_tr': True, 'u_orb': False, 'u_mom': False, 'u_pb': False, 'u_range': False, 'sl_atr': 2.0, 'tp_r': 2.5, 'use_daily': True, 'use_be': False, 'be_trig': 1.2
     },
     'GBPUSD': {
         'ticker': 'GBPUSD=X', 'point': 0.00001, 'spread_pts': 15, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 8, 'is_jpy': False,
-        'u_tr': True, 'u_orb': False, 'u_mom': False, 'u_pb': False, 'sl_atr': 3.0, 'tp_r': 2.5, 'use_daily': True, 'use_be': True, 'be_trig': 1.0
+        'u_tr': True, 'u_orb': False, 'u_mom': False, 'u_pb': False, 'u_range': False, 'sl_atr': 3.0, 'tp_r': 2.5, 'use_daily': True, 'use_be': True, 'be_trig': 1.0
     },
     'USDCAD': {
         'ticker': 'USDCAD=X', 'point': 0.00001, 'spread_pts': 18, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 13, 'is_jpy': False,
-        'u_tr': False, 'u_orb': False, 'u_mom': False, 'u_pb': True, 'sl_atr': 2.5, 'tp_r': 2.5, 'use_daily': True, 'use_be': True, 'be_trig': 1.5
+        'u_tr': False, 'u_orb': False, 'u_mom': False, 'u_pb': True, 'u_range': False, 'sl_atr': 2.5, 'tp_r': 2.5, 'use_daily': True, 'use_be': True, 'be_trig': 1.5
     },
     'USDJPY': {
         'ticker': 'USDJPY=X', 'point': 0.001,   'spread_pts': 12, 'lot_units': 100000, 'comm_lot': 7.0, 'orb_start': 0, 'is_jpy': True,
-        'u_tr': True, 'u_orb': True, 'u_mom': False, 'u_pb': True, 'sl_atr': 2.5, 'tp_r': 3.0, 'use_daily': True, 'use_be': True, 'be_trig': 2.0
+        'u_tr': True, 'u_orb': True, 'u_mom': False, 'u_pb': True, 'u_range': False, 'sl_atr': 2.5, 'tp_r': 3.0, 'use_daily': True, 'use_be': True, 'be_trig': 2.0
     }
 }
 
@@ -64,6 +62,11 @@ def load_data(pair, start_date='2020-01-01', end_date='2026-08-29'):
     df_h1['DI_Plus'] = ta.trend.adx_pos(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
     df_h1['DI_Minus'] = ta.trend.adx_neg(df_h1['High'], df_h1['Low'], df_h1['Close'], window=14)
 
+    bb = ta.volatility.BollingerBands(df_h1['Close'], window=20, window_dev=2)
+    df_h1['BB_High'] = bb.bollinger_hband()
+    df_h1['BB_Low'] = bb.bollinger_lband()
+    df_h1['BB_Mid'] = bb.bollinger_mavg()
+
     data_dict = {
         'times': df_h1.index,
         'High': df_h1['High'].values,
@@ -78,6 +81,9 @@ def load_data(pair, start_date='2020-01-01', end_date='2026-08-29'):
         'ADX': df_h1['ADX'].values,
         'DI_Plus': df_h1['DI_Plus'].values,
         'DI_Minus': df_h1['DI_Minus'].values,
+        'BB_High': df_h1['BB_High'].values,
+        'BB_Low': df_h1['BB_Low'].values,
+        'BB_Mid': df_h1['BB_Mid'].values,
         'Daily_Trend': df_h1['Daily_Trend'].values,
         'hours': df_h1.index.hour.values,
         'day_strs': df_h1.index.strftime('%Y-%m-%d').values
@@ -86,7 +92,7 @@ def load_data(pair, start_date='2020-01-01', end_date='2026-08-29'):
     DATA_CACHE[pair] = data_dict
     return data_dict
 
-def run_backtest(pair, use_dynamic_risk=True, risk_pct=0.01, fixed_lot=0.10, initial_capital=10000.0):
+def run_backtest(pair, use_dynamic_risk=True, risk_pct=0.01, fixed_lot=0.10, initial_capital=500.0):
     cfg = PAIR_CONFIGS[pair]
     d = load_data(pair)
     point = cfg['point']
@@ -95,13 +101,15 @@ def run_backtest(pair, use_dynamic_risk=True, risk_pct=0.01, fixed_lot=0.10, ini
     orb_start = cfg['orb_start']
     is_jpy = cfg['is_jpy']
 
-    u_tr, u_orb, u_mom, u_pb = cfg['u_tr'], cfg['u_orb'], cfg['u_mom'], cfg['u_pb']
+    u_tr, u_orb, u_mom, u_pb, u_range = cfg['u_tr'], cfg['u_orb'], cfg['u_mom'], cfg['u_pb'], cfg['u_range']
     sl_atr, tp_r = cfg['sl_atr'], cfg['tp_r']
     use_daily, use_be, be_trig = cfg['use_daily'], cfg['use_be'], cfg['be_trig']
 
     High, Low, Close, ATR = d['High'], d['Low'], d['Close'], d['ATR']
     Don_H, Don_L = d['Donchian_High'], d['Donchian_Low']
     EMA_F, EMA_S = d['EMA_Fast'], d['EMA_Slow']
+    BB_H, BB_L = d['BB_High'], d['BB_Low']
+    RSI_v, ADX_v = d['RSI'], d['ADX']
     Daily_T = d['Daily_Trend']
     hours, day_strs, times = d['hours'], d['day_strs'], d['times']
     n = len(Close)
@@ -176,6 +184,8 @@ def run_backtest(pair, use_dynamic_risk=True, risk_pct=0.01, fixed_lot=0.10, ini
 
         h1_trend = 1 if EMA_F[i] > EMA_S[i] else (-1 if EMA_F[i] < EMA_S[i] else 0)
         daily_trend = Daily_T[i] if use_daily else 0
+        adx_val = ADX_v[i]
+        rsi_val = RSI_v[i]
 
         buy_ok = (h1_trend == 1) and (not use_daily or daily_trend == 1)
         sell_ok = (h1_trend == -1) and (not use_daily or daily_trend == -1)
@@ -233,14 +243,28 @@ def run_backtest(pair, use_dynamic_risk=True, risk_pct=0.01, fixed_lot=0.10, ini
                 pos_units = calc_units(sl_dist)
                 open_positions.append({'strat': 'PULLBACK', 'type': 'SELL', 'entry': entry, 'sl': entry + sl_dist, 'tp': entry - sl_dist * tp_r, 'units': pos_units})
 
+        # 4) Range-Bound Mean Reversion (Bollinger Bands)
+        if u_range and adx_val < 22.0:
+            if not any(p['strat'] == 'RANGE' for p in open_positions):
+                if l <= BB_L[i] and c > BB_L[i] and rsi_val <= 38.0:
+                    entry = c + spread
+                    sl_dist = atr * 1.8
+                    pos_units = calc_units(sl_dist)
+                    open_positions.append({'strat': 'RANGE', 'type': 'BUY', 'entry': entry, 'sl': entry - sl_dist, 'tp': entry + sl_dist * 2.0, 'units': pos_units})
+                elif h >= BB_H[i] and c < BB_H[i] and rsi_val >= 62.0:
+                    entry = c
+                    sl_dist = atr * 1.8
+                    pos_units = calc_units(sl_dist)
+                    open_positions.append({'strat': 'RANGE', 'type': 'SELL', 'entry': entry, 'sl': entry + sl_dist, 'tp': entry - sl_dist * 2.0, 'units': pos_units})
+
     df_trades = pd.DataFrame(trades)
     return df_trades, balance, max_dd
 
 if __name__ == "__main__":
-    print("\n=================== OPTIMIZED PAIR BACKTEST SUMMARY (1% RISK / TRADE) ===================")
+    print("\n=================== MULTI-REGIME PAIR BACKTEST SUMMARY (1% RISK / TRADE) ===================")
     for p in PAIRS:
         df_t, bal, max_dd = run_backtest(p, use_dynamic_risk=True, risk_pct=0.01)
-        profit = bal - 10000.0
+        profit = bal - 500.0
         win_rate = (df_t['pnl'] > 0).mean() * 100 if not df_t.empty else 0
         pf = df_t[df_t['pnl'] > 0]['pnl'].sum() / abs(df_t[df_t['pnl'] < 0]['pnl'].sum()) if (df_t['pnl'] < 0).sum() != 0 else 0
         print(f"[{p}] Trades: {len(df_t)} | Net PnL: ${profit:+.2f} | Win Rate: {win_rate:.1f}% | Max DD: {max_dd:.2f}% | Profit Factor: {pf:.2f}")

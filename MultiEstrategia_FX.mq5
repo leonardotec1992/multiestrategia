@@ -3,12 +3,12 @@
 //|  EA Multi-Estrategia Avanzado para Forex                          |
 //|  EUR/USD | GBP/USD | USD/CAD | USD/JPY                             |
 //|  Auto-detecta par, ajusta pips/puntos (3 y 5 digitos),            |
-//|  aplica filtro de tendencia diaria (D1) y H1, y adapta perfiles  |
-//|  optimizados (London Breakout para GBPUSD, Tokyo Breakout para    |
-//|  USDJPY, Donchian para EURUSD, EMA Pullback para USDCAD).        |
+//|  aplica filtro de tendencia diaria (D1) y H1, e incluye modulo    |
+//|  de Regimenes de Mercado (Tendencial ADX >= 22 / Rango ADX < 22   |
+//|  con Bandas de Bollinger + RSI Reversal).                         |
 //+------------------------------------------------------------------+
 #property copyright "MultiEstrategia FX Optimizado"
-#property version   "2.30"
+#property version   "2.40"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -23,7 +23,7 @@ input double SL_ATR          = 2.5;     // Stop Loss = ATR x esto (Ajustado por 
 input double TP_R            = 2.5;     // Take Profit = SL x esto (Risk:Reward Ratio)
 input int    ATR_Periodo     = 14;      // Periodo ATR
 input int    Desviacion      = 20;      // Slippage maximo en puntos (2.0 pips)
-input long   Magic_Base      = 77000;   // Magic base (cada estrategia usa base+1..+4)
+input long   Magic_Base      = 77000;   // Magic base (cada estrategia usa base+1..+5)
 input bool   Guardar_CSV     = true;    // Exportar ejecucion de operaciones a CSV
 input bool   Alertas_Movil   = false;   // Notificaciones push al movil
 input bool   Auto_Perfil_Par = true;    // Auto-configurar estrategias optimizadas segun el par detectado
@@ -37,13 +37,15 @@ input double Max_Perdida_Dia_USD= 50.0;   // Perdida maxima diaria en USD
 input bool   Usar_Max_SL_Seguidos= true;  // Detener trading si se alcanzan 2 Stop Loss seguidos en el dia
 input int    Max_SL_Seguidos_Dia= 2;      // Numero de SL seguidos para pausar operaciones hasta mañana
 
-input string _mtf = "===== FILTROS DE TENDENCIA =====";
+input string _mtf = "===== FILTROS DE TENDENCIA & REGIMEN =====";
 input bool   Usar_Filtro_Daily = true;    // Medir tendencia en D1 (EMA20 vs EMA50) para sesgo mayor
 input int    Daily_EMA_Fast    = 20;      // EMA Rapida D1
 input int    Daily_EMA_Slow    = 50;      // EMA Lenta D1
 input bool   Usar_Filtro_H1    = true;    // Medir tendencia en H1 para validar entradas M5/H1
 input int    H1_EMA_Fast       = 20;      // EMA Rapida H1
 input int    H1_EMA_Slow       = 100;     // EMA Lenta H1
+input int    Mom_ADX_Periodo   = 14;      // Periodo ADX
+input double ADX_Min_Tendencia = 22.0;    // Umbral ADX para clasificar mercado Tendencial vs Rango Lateral
 
 input string _t1 = "===== 1) TENDENCIA (Donchian Breakout) =====";
 input bool   Usar_Trend      = true;
@@ -56,13 +58,13 @@ input int    ORB_Rango_Min   = 480;     // Duracion del rango asiatico (480 min 
 input double ORB_Buffer_Pips = 1.0;     // Pips extra de filtro de ruptura
 input int    ORB_Max_Horas   = 12;      // Ventana max de operacion tras el rango
 
-input string _t3 = "===== 3) MOMENTUM (ADX + RSI) =====";
-input bool   Usar_Momentum   = false;   // Desactivado para la mayoria de pares por auditoria
-input int    Mom_ADX_Periodo = 14;
-input double Mom_ADX_Min     = 25.0;    // ADX minimo para confirmar fuerza
+input string _t3 = "===== 3) RANGO LATERAL & REVERSION (Bollinger + RSI) =====";
+input bool   Usar_Rango_BB   = true;    // Estrategia de reversion a la media para rangos laterales
+input int    BB_Periodo      = 20;      // Periodo Bandas de Bollinger
+input double BB_Desviacion   = 2.0;     // Desviacion estandar
 input int    RSI_Periodo     = 14;      // Periodo RSI
-input double RSI_Max_Buy     = 65.0;    // RSI maximo permitido para Compras
-input double RSI_Min_Sell    = 35.0;    // RSI minimo permitido para Ventas
+input double RSI_Sobrecompra = 62.0;    // RSI limite sobrecompra para ventas en rango
+input double RSI_Sobreventa  = 38.0;    // RSI limite sobreventa para compras en rango
 
 input string _t4 = "===== 4) PULLBACK a EMA =====";
 input bool   Usar_Pullback   = true;
@@ -80,11 +82,11 @@ int    hATR=INVALID_HANDLE;
 int    hH1_Fast=INVALID_HANDLE, hH1_Slow=INVALID_HANDLE;
 int    hD1_Fast=INVALID_HANDLE, hD1_Slow=INVALID_HANDLE;
 int    hM5_Fast=INVALID_HANDLE, hM5_Slow=INVALID_HANDLE;
-int    hADX=INVALID_HANDLE, hRSI=INVALID_HANDLE;
+int    hADX=INVALID_HANDLE, hRSI=INVALID_HANDLE, hBB=INVALID_HANDLE;
 datetime g_lastBar=0;
 
 // Variables dinámicas modificables en runtime
-bool   g_usar_trend, g_usar_orb, g_usar_momentum, g_usar_pullback;
+bool   g_usar_trend, g_usar_orb, g_usar_pullback, g_usar_rango_bb;
 double g_sl_atr, g_tp_r;
 bool   g_usar_breakeven;
 double g_be_trigger_r;
@@ -102,14 +104,14 @@ double g_pipPoint = 0.0001;
 // Magic numbers
 long MagTrend(){ return Magic_Base+1; }
 long MagORB(){   return Magic_Base+2; }
-long MagMom(){   return Magic_Base+3; }
+long MagRange(){ return Magic_Base+3; }
 long MagPB(){    return Magic_Base+4; }
 
 string StrategyName(long m)
 {
    if(m==MagTrend()) return "TREND";
    if(m==MagORB())   return "ORB";
-   if(m==MagMom())   return "MOMENTUM";
+   if(m==MagRange()) return "RANGE";
    if(m==MagPB())    return "PULLBACK";
    return "?";
 }
@@ -118,7 +120,7 @@ long PositionMagicFromName(string name)
 {
    if(name=="TREND") return MagTrend();
    if(name=="ORB") return MagORB();
-   if(name=="MOMENTUM") return MagMom();
+   if(name=="RANGE") return MagRange();
    if(name=="PULLBACK") return MagPB();
    return Magic_Base;
 }
@@ -129,7 +131,7 @@ void ApplyPairOptimizationProfile()
    // Copy inputs to runtime variables
    g_usar_trend      = Usar_Trend;
    g_usar_orb        = Usar_ORB;
-   g_usar_momentum   = Usar_Momentum;
+   g_usar_rango_bb   = Usar_Rango_BB;
    g_usar_pullback   = Usar_Pullback;
    g_sl_atr          = SL_ATR;
    g_tp_r            = TP_R;
@@ -145,31 +147,29 @@ void ApplyPairOptimizationProfile()
 
    if(StringFind(sym, "EURUSD") >= 0)
    {
-      g_usar_trend = true; g_usar_orb = false; g_usar_momentum = false; g_usar_pullback = false;
+      g_usar_trend = true; g_usar_orb = false; g_usar_rango_bb = true; g_usar_pullback = false;
       g_sl_atr = 2.0; g_tp_r = 2.5; g_usar_breakeven = false; g_be_trigger_r = 1.2;
-      Print("[PROFILER] Perfil cargado para EURUSD: Donchian Trend SL=2.0x TP=2.5x");
+      Print("[PROFILER] Perfil cargado para EURUSD: Donchian Trend + BB Range SL=2.0x TP=2.5x");
    }
    else if(StringFind(sym, "GBPUSD") >= 0)
    {
-      // London Asian-Range Breakout Strategy
-      g_usar_trend = false; g_usar_orb = true; g_usar_momentum = false; g_usar_pullback = false;
-      g_orb_hora_inicio = 0; g_orb_rango_min = 480; // 00:00 - 08:00 Asian Range
+      g_usar_trend = true; g_usar_orb = true; g_usar_rango_bb = true; g_usar_pullback = false;
+      g_orb_hora_inicio = 0; g_orb_rango_min = 480;
       g_sl_atr = 2.5; g_tp_r = 2.5; g_usar_breakeven = true; g_be_trigger_r = 1.0;
-      Print("[PROFILER] Perfil cargado para GBPUSD: London Asian-Range Breakout (00:00-08:00) SL=2.5x TP=2.5x");
+      Print("[PROFILER] Perfil cargado para GBPUSD: London Asian Breakout + BB Range SL=2.5x TP=2.5x");
    }
    else if(StringFind(sym, "USDCAD") >= 0)
    {
-      g_usar_trend = false; g_usar_orb = false; g_usar_momentum = false; g_usar_pullback = true;
+      g_usar_trend = false; g_usar_orb = false; g_usar_rango_bb = true; g_usar_pullback = true;
       g_sl_atr = 2.5; g_tp_r = 2.5; g_usar_breakeven = true; g_be_trigger_r = 1.5;
-      Print("[PROFILER] Perfil cargado para USDCAD: EMA Pullback SL=2.5x TP=2.5x BE=1.5x");
+      Print("[PROFILER] Perfil cargado para USDCAD: EMA Pullback + BB Range SL=2.5x TP=2.5x");
    }
    else if(StringFind(sym, "USDJPY") >= 0)
    {
-      // Tokyo Asian Session Breakout Strategy
-      g_usar_trend = true; g_usar_orb = true; g_usar_momentum = false; g_usar_pullback = true;
-      g_orb_hora_inicio = 0; g_orb_rango_min = 360; // 00:00 - 06:00 Tokyo Range
+      g_usar_trend = true; g_usar_orb = true; g_usar_rango_bb = true; g_usar_pullback = true;
+      g_orb_hora_inicio = 0; g_orb_rango_min = 360;
       g_sl_atr = 2.5; g_tp_r = 3.0; g_usar_breakeven = true; g_be_trigger_r = 2.0;
-      Print("[PROFILER] Perfil cargado para USDJPY: Tokyo Session Breakout + Pullback SL=2.5x TP=3.0x");
+      Print("[PROFILER] Perfil cargado para USDJPY: Tokyo Breakout + BB Range + Pullback SL=2.5x TP=3.0x");
    }
 }
 
@@ -406,7 +406,7 @@ void LogOpen(string estrategia,ENUM_ORDER_TYPE type,double price,double lot,
    FileClose(h);
 }
 
-void OpenTrade(long magic,ENUM_ORDER_TYPE type,string estrategia)
+void OpenTrade(long magic,ENUM_ORDER_TYPE type,string estrategia, double sl_mult=2.5, double tp_mult=2.5)
 {
    if(CircuitBreakerTriggered())
    {
@@ -415,7 +415,7 @@ void OpenTrade(long magic,ENUM_ORDER_TYPE type,string estrategia)
    }
 
    double atr=ATRv(1); if(atr<=0) return;
-   double slDist=atr*g_sl_atr, tpDist=slDist*g_tp_r;
+   double slDist=atr*sl_mult, tpDist=slDist*tp_mult;
    double ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK), bid=SymbolInfoDouble(_Symbol,SYMBOL_BID);
    double price=(type==ORDER_TYPE_BUY)?ask:bid;
    double sl=(type==ORDER_TYPE_BUY)? price-slDist : price+slDist;
@@ -438,22 +438,24 @@ void OpenTrade(long magic,ENUM_ORDER_TYPE type,string estrategia)
 }
 
 //====================== EVALUACION DE LAS ESTRATEGIAS =============
-// 1) TENDENCIA: Donchian Channel Breakout + Filtros MTF
+// 1) TENDENCIA: Donchian Channel Breakout (Regimen Tendencial: ADX >= 22)
 void CheckTrend()
 {
    if(!g_usar_trend || HasPos(MagTrend())) return;
+   double adx = BufV(hADX, 0, 1);
+   if(adx < ADX_Min_Tendencia) return;
 
    double hh=HighestHigh(Trend_Donchian,2);
    double ll=LowestLow(Trend_Donchian,2);
    double c1=iClose(_Symbol,PERIOD_CURRENT,1);
 
    if(c1>hh && IsTrendAligned(1))
-      OpenTrade(MagTrend(),ORDER_TYPE_BUY,"TREND");
+      OpenTrade(MagTrend(),ORDER_TYPE_BUY,"TREND", g_sl_atr, g_tp_r);
    else if(c1<ll && IsTrendAligned(-1))
-      OpenTrade(MagTrend(),ORDER_TYPE_SELL,"TREND");
+      OpenTrade(MagTrend(),ORDER_TYPE_SELL,"TREND", g_sl_atr, g_tp_r);
 }
 
-// 2) ORB / RANGO ASIATICO (London Breakout para GBPUSD, Tokyo Breakout para USDJPY)
+// 2) ORB / RANGO ASIATICO (Regimen Tendencial: ADX >= 22)
 void ORBTick()
 {
    if(!g_usar_orb) return;
@@ -477,33 +479,48 @@ void ORBTick()
 
    if(mins>=wEnd && mins<wLimit && g_orbHi>0 && g_orbLo<DBL_MAX && !g_orbTraded && !HasPos(MagORB()))
    {
-      if(bid>g_orbHi+buf && IsTrendAligned(1))
+      double adx = BufV(hADX, 0, 1);
+      if(adx >= ADX_Min_Tendencia)
       {
-         OpenTrade(MagORB(),ORDER_TYPE_BUY,"ORB");
-         g_orbTraded=true;
-      }
-      else if(ask<g_orbLo-buf && IsTrendAligned(-1))
-      {
-         OpenTrade(MagORB(),ORDER_TYPE_SELL,"ORB");
-         g_orbTraded=true;
+         if(bid>g_orbHi+buf && IsTrendAligned(1))
+         {
+            OpenTrade(MagORB(),ORDER_TYPE_BUY,"ORB", g_sl_atr, g_tp_r);
+            g_orbTraded=true;
+         }
+         else if(ask<g_orbLo-buf && IsTrendAligned(-1))
+         {
+            OpenTrade(MagORB(),ORDER_TYPE_SELL,"ORB", g_sl_atr, g_tp_r);
+            g_orbTraded=true;
+         }
       }
    }
 }
 
-// 3) MOMENTUM: ADX + DI + Filtro RSI
-void CheckMomentum()
+// 3) RANGO LATERAL & ALTA VOLATILIDAD (Regimen Lateral: ADX < 22)
+void CheckRangeBB()
 {
-   if(!g_usar_momentum || HasPos(MagMom())) return;
-   double adx=BufV(hADX,0,1), plus=BufV(hADX,1,1), minus=BufV(hADX,2,1);
-   double rsi=BufV(hRSI,0,1);
+   if(!g_usar_rango_bb || HasPos(MagRange())) return;
+   double adx = BufV(hADX, 0, 1);
+   if(adx >= ADX_Min_Tendencia) return; // Solo opera en consolidaciones laterales
 
-   if(adx<Mom_ADX_Min) return;
+   double bb_low = BufV(hBB, 2, 1); // Lower band
+   double bb_high = BufV(hBB, 1, 1); // Upper band
+   double rsi = BufV(hRSI, 0, 1);
 
-   double c1=iClose(_Symbol,PERIOD_CURRENT,1), o1=iOpen(_Symbol,PERIOD_CURRENT,1);
-   if(plus>minus && c1>o1 && rsi>=45.0 && rsi<=RSI_Max_Buy && IsTrendAligned(1))
-      OpenTrade(MagMom(),ORDER_TYPE_BUY,"MOMENTUM");
-   else if(minus>plus && c1<o1 && rsi<=55.0 && rsi>=RSI_Min_Sell && IsTrendAligned(-1))
-      OpenTrade(MagMom(),ORDER_TYPE_SELL,"MOMENTUM");
+   double l1=iLow(_Symbol,PERIOD_CURRENT,1);
+   double h1=iHigh(_Symbol,PERIOD_CURRENT,1);
+   double c1=iClose(_Symbol,PERIOD_CURRENT,1);
+
+   // Reversion en sobreventa
+   if(l1 <= bb_low && c1 > bb_low && rsi <= RSI_Sobreventa)
+   {
+      OpenTrade(MagRange(), ORDER_TYPE_BUY, "RANGE", 1.8, 2.0);
+   }
+   // Reversion en sobrecompra
+   else if(h1 >= bb_high && c1 < bb_high && rsi >= RSI_Sobrecompra)
+   {
+      OpenTrade(MagRange(), ORDER_TYPE_SELL, "RANGE", 1.8, 2.0);
+   }
 }
 
 // 4) PULLBACK: Retroceso a EMA M5/H1 + Filtros MTF
@@ -516,10 +533,10 @@ void CheckPullback()
 
    double c1=iClose(_Symbol,PERIOD_CURRENT,1), l1=iLow(_Symbol,PERIOD_CURRENT,1), h1=iHigh(_Symbol,PERIOD_CURRENT,1);
 
-   if(ef>es && l1<=ef && c1>ef && rsi<RSI_Max_Buy && IsTrendAligned(1))
-      OpenTrade(MagPB(),ORDER_TYPE_BUY,"PULLBACK");
-   else if(ef<es && h1>=ef && c1<ef && rsi>RSI_Min_Sell && IsTrendAligned(-1))
-      OpenTrade(MagPB(),ORDER_TYPE_SELL,"PULLBACK");
+   if(ef>es && l1<=ef && c1>ef && rsi<RSI_Sobrecompra && IsTrendAligned(1))
+      OpenTrade(MagPB(),ORDER_TYPE_BUY,"PULLBACK", g_sl_atr, g_tp_r);
+   else if(ef<es && h1>=ef && c1<ef && rsi>RSI_Sobreventa && IsTrendAligned(-1))
+      OpenTrade(MagPB(),ORDER_TYPE_SELL,"PULLBACK", g_sl_atr, g_tp_r);
 }
 
 //====================== REGISTRO AL CIERRE ==========================
@@ -614,13 +631,13 @@ void ShowPanel()
    string d1Str = (d1Trend == 1) ? "ALCISTA" : ((d1Trend == -1) ? "BAJISTA" : "NEUTRAL");
    string h1Str = (h1Trend == 1) ? "ALCISTA" : ((h1Trend == -1) ? "BAJISTA" : "NEUTRAL");
 
-   string s="=== MULTI-ESTRATEGIA OPTIMIZADA "+_Symbol+" v2.30 ===\n";
+   string s="=== MULTI-ESTRATEGIA OPTIMIZADA "+_Symbol+" v2.40 ===\n";
    s+="Tendencia D1 (EMA "+(string)Daily_EMA_Fast+"/"+(string)Daily_EMA_Slow+"): " + d1Str + "\n";
    s+="Tendencia H1 (EMA "+(string)H1_EMA_Fast+"/"+(string)H1_EMA_Slow+"): " + h1Str + "\n";
    s+="PnL Hoy: $" + DoubleToString(dailyPnL, 2) + (CircuitBreakerTriggered() ? " [CIRCUIT BREAKER ACTIVADO]" : "") + "\n\n";
    s+=LineaEstrategia("1 TREND",   g_usar_trend,   MagTrend());
    s+=LineaEstrategia("2 ORB/Breakout", g_usar_orb, MagORB());
-   s+=LineaEstrategia("3 MOMENTUM",g_usar_momentum,MagMom());
+   s+=LineaEstrategia("3 BB RANGE",g_usar_rango_bb,MagRange());
    s+=LineaEstrategia("4 PULLBACK",g_usar_pullback,MagPB());
    s+="\nGestión de Riesgo: " + (Usar_Riesgo_Dinamico ? DoubleToString(Pct_Riesgo_Cuenta,1)+"% / Op" : "Lote Fijo "+DoubleToString(Lote_Fijo,2)) + "\n";
    s+="SL "+DoubleToString(g_sl_atr,1)+"xATR | TP "+DoubleToString(g_tp_r,1)+"xSL\n";
@@ -652,6 +669,7 @@ int OnInit()
    hM5_Slow  = iMA(_Symbol,PERIOD_CURRENT,PB_EMA_Slow,0,MODE_EMA,PRICE_CLOSE);
    hADX      = iADX(_Symbol,PERIOD_CURRENT,Mom_ADX_Periodo);
    hRSI      = iRSI(_Symbol,PERIOD_CURRENT,RSI_Periodo,PRICE_CLOSE);
+   hBB       = iBands(_Symbol,PERIOD_CURRENT,BB_Periodo,0,BB_Desviacion,PRICE_CLOSE);
 
    hH1_Fast  = iMA(_Symbol,PERIOD_H1,H1_EMA_Fast,0,MODE_EMA,PRICE_CLOSE);
    hH1_Slow  = iMA(_Symbol,PERIOD_H1,H1_EMA_Slow,0,MODE_EMA,PRICE_CLOSE);
@@ -660,8 +678,8 @@ int OnInit()
    hD1_Slow  = iMA(_Symbol,PERIOD_D1,Daily_EMA_Slow,0,MODE_EMA,PRICE_CLOSE);
 
    if(hATR==INVALID_HANDLE||hM5_Fast==INVALID_HANDLE||hM5_Slow==INVALID_HANDLE||
-      hADX==INVALID_HANDLE||hRSI==INVALID_HANDLE||hH1_Fast==INVALID_HANDLE||
-      hH1_Slow==INVALID_HANDLE||hD1_Fast==INVALID_HANDLE||hD1_Slow==INVALID_HANDLE)
+      hADX==INVALID_HANDLE||hRSI==INVALID_HANDLE||hBB==INVALID_HANDLE||
+      hH1_Fast==INVALID_HANDLE||hH1_Slow==INVALID_HANDLE||hD1_Fast==INVALID_HANDLE||hD1_Slow==INVALID_HANDLE)
    { Print("Error creando handles de indicadores"); return INIT_FAILED; }
 
    ShowPanel();
@@ -675,6 +693,7 @@ void OnDeinit(const int reason)
    if(hM5_Slow!=INVALID_HANDLE) IndicatorRelease(hM5_Slow);
    if(hADX!=INVALID_HANDLE)     IndicatorRelease(hADX);
    if(hRSI!=INVALID_HANDLE)     IndicatorRelease(hRSI);
+   if(hBB!=INVALID_HANDLE)      IndicatorRelease(hBB);
    if(hH1_Fast!=INVALID_HANDLE) IndicatorRelease(hH1_Fast);
    if(hH1_Slow!=INVALID_HANDLE) IndicatorRelease(hH1_Slow);
    if(hD1_Fast!=INVALID_HANDLE) IndicatorRelease(hD1_Fast);
@@ -690,7 +709,7 @@ void OnTick()
    if(EnHorario() && NewBar())
    {
       if(g_usar_trend)    CheckTrend();
-      if(g_usar_momentum) CheckMomentum();
+      if(g_usar_rango_bb) CheckRangeBB();
       if(g_usar_pullback) CheckPullback();
    }
 
