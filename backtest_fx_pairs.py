@@ -6,7 +6,7 @@ import ta
 
 """
 Optimized Backtest Engine for Forex Pairs: EUR/USD, GBP/USD, USD/CAD, USD/JPY (2020-present).
-Configured with specific optimal strategy profiles for each pair:
+Configured with specific optimal strategy profiles and dynamic risk-based lot sizing (1% risk per trade):
 - EURUSD: Donchian Trend Breakout (SL 2.0x ATR, TP 2.5x SL)
 - GBPUSD: Donchian Trend Breakout (SL 3.0x ATR, TP 2.5x SL, BE 1.0x)
 - USDCAD: EMA Pullback (SL 2.5x ATR, TP 2.5x SL, BE 1.5x)
@@ -86,12 +86,11 @@ def load_data(pair, start_date='2020-01-01', end_date='2026-08-29'):
     DATA_CACHE[pair] = data_dict
     return data_dict
 
-def run_backtest(pair, lot_size=0.10, initial_capital=10000.0):
+def run_backtest(pair, use_dynamic_risk=True, risk_pct=0.01, fixed_lot=0.10, initial_capital=10000.0):
     cfg = PAIR_CONFIGS[pair]
     d = load_data(pair)
     point = cfg['point']
     spread = cfg['spread_pts'] * point
-    units = lot_size * cfg['lot_units']
     comm_per_unit = cfg['comm_lot'] / cfg['lot_units']
     orb_start = cfg['orb_start']
     is_jpy = cfg['is_jpy']
@@ -126,6 +125,7 @@ def run_backtest(pair, lot_size=0.10, initial_capital=10000.0):
         still_open = []
         for pos in open_positions:
             entry, sl, tp, ptype = pos['entry'], pos['sl'], pos['tp'], pos['type']
+            units = pos['units']
             be = pos.get('be', False)
 
             sl_dist = abs(entry - sl)
@@ -180,14 +180,28 @@ def run_backtest(pair, lot_size=0.10, initial_capital=10000.0):
         buy_ok = (h1_trend == 1) and (not use_daily or daily_trend == 1)
         sell_ok = (h1_trend == -1) and (not use_daily or daily_trend == -1)
 
+        # Dynamic risk calculation helper
+        def calc_units(sl_distance):
+            if not use_dynamic_risk:
+                return fixed_lot * cfg['lot_units']
+            risk_usd = balance * risk_pct
+            raw_units = risk_usd / sl_distance if sl_distance > 0 else fixed_lot * cfg['lot_units']
+            lot = round(raw_units / cfg['lot_units'], 2)
+            lot = max(0.01, min(10.0, lot))
+            return lot * cfg['lot_units']
+
         # 1) Donchian Trend
         if u_tr and not any(p['strat'] == 'TREND' for p in open_positions):
             if c > Don_H[i] and buy_ok:
                 entry = c + spread
-                open_positions.append({'strat': 'TREND', 'type': 'BUY', 'entry': entry, 'sl': entry - atr * sl_atr, 'tp': entry + atr * sl_atr * tp_r})
+                sl_dist = atr * sl_atr
+                pos_units = calc_units(sl_dist)
+                open_positions.append({'strat': 'TREND', 'type': 'BUY', 'entry': entry, 'sl': entry - sl_dist, 'tp': entry + sl_dist * tp_r, 'units': pos_units})
             elif c < Don_L[i] and sell_ok:
                 entry = c
-                open_positions.append({'strat': 'TREND', 'type': 'SELL', 'entry': entry, 'sl': entry + atr * sl_atr, 'tp': entry - atr * sl_atr * tp_r})
+                sl_dist = atr * sl_atr
+                pos_units = calc_units(sl_dist)
+                open_positions.append({'strat': 'TREND', 'type': 'SELL', 'entry': entry, 'sl': entry + sl_dist, 'tp': entry - sl_dist * tp_r, 'units': pos_units})
 
         # 2) ORB
         if u_orb and hour > orb_start and hour < orb_start + 12 and orb_hi is not None and not orb_traded:
@@ -195,11 +209,15 @@ def run_backtest(pair, lot_size=0.10, initial_capital=10000.0):
                 buf = 10 * point
                 if c > orb_hi + buf and buy_ok:
                     entry = c + spread
-                    open_positions.append({'strat': 'ORB', 'type': 'BUY', 'entry': entry, 'sl': entry - atr * sl_atr, 'tp': entry + atr * sl_atr * tp_r})
+                    sl_dist = atr * sl_atr
+                    pos_units = calc_units(sl_dist)
+                    open_positions.append({'strat': 'ORB', 'type': 'BUY', 'entry': entry, 'sl': entry - sl_dist, 'tp': entry + sl_dist * tp_r, 'units': pos_units})
                     orb_traded = True
                 elif c < orb_lo - buf and sell_ok:
                     entry = c
-                    open_positions.append({'strat': 'ORB', 'type': 'SELL', 'entry': entry, 'sl': entry + atr * sl_atr, 'tp': entry - atr * sl_atr * tp_r})
+                    sl_dist = atr * sl_atr
+                    pos_units = calc_units(sl_dist)
+                    open_positions.append({'strat': 'ORB', 'type': 'SELL', 'entry': entry, 'sl': entry + sl_dist, 'tp': entry - sl_dist * tp_r, 'units': pos_units})
                     orb_traded = True
 
         # 3) Pullback
@@ -207,18 +225,22 @@ def run_backtest(pair, lot_size=0.10, initial_capital=10000.0):
             ef, es = EMA_F[i], EMA_S[i]
             if ef > es and l <= ef and c > ef and buy_ok:
                 entry = c + spread
-                open_positions.append({'strat': 'PULLBACK', 'type': 'BUY', 'entry': entry, 'sl': entry - atr * sl_atr, 'tp': entry + atr * sl_atr * tp_r})
+                sl_dist = atr * sl_atr
+                pos_units = calc_units(sl_dist)
+                open_positions.append({'strat': 'PULLBACK', 'type': 'BUY', 'entry': entry, 'sl': entry - sl_dist, 'tp': entry + sl_dist * tp_r, 'units': pos_units})
             elif ef < es and h >= ef and c < ef and sell_ok:
                 entry = c
-                open_positions.append({'strat': 'PULLBACK', 'type': 'SELL', 'entry': entry, 'sl': entry + atr * sl_atr, 'tp': entry - atr * sl_atr * tp_r})
+                sl_dist = atr * sl_atr
+                pos_units = calc_units(sl_dist)
+                open_positions.append({'strat': 'PULLBACK', 'type': 'SELL', 'entry': entry, 'sl': entry + sl_dist, 'tp': entry - sl_dist * tp_r, 'units': pos_units})
 
     df_trades = pd.DataFrame(trades)
     return df_trades, balance, max_dd
 
 if __name__ == "__main__":
-    print("\n=================== OPTIMIZED PAIR BACKTEST SUMMARY ===================")
+    print("\n=================== OPTIMIZED PAIR BACKTEST SUMMARY (1% RISK / TRADE) ===================")
     for p in PAIRS:
-        df_t, bal, max_dd = run_backtest(p)
+        df_t, bal, max_dd = run_backtest(p, use_dynamic_risk=True, risk_pct=0.01)
         profit = bal - 10000.0
         win_rate = (df_t['pnl'] > 0).mean() * 100 if not df_t.empty else 0
         pf = df_t[df_t['pnl'] > 0]['pnl'].sum() / abs(df_t[df_t['pnl'] < 0]['pnl'].sum()) if (df_t['pnl'] < 0).sum() != 0 else 0

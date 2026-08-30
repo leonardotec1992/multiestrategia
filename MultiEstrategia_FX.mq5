@@ -7,7 +7,7 @@
 //|  optimizados auditados desde 2020 a la fecha.                     |
 //+------------------------------------------------------------------+
 #property copyright "MultiEstrategia FX Optimizado"
-#property version   "2.10"
+#property version   "2.20"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -15,7 +15,9 @@ CTrade trade;
 
 //====================== INPUTS ======================================
 input string _gen = "===== GENERAL & RISK MANAGEMENT =====";
-input double Lote            = 0.10;    // Lote por operacion (fijo)
+input bool   Usar_Riesgo_Dinamico= true;  // Usar lotaje dinamico basado en % de riesgo de la cuenta
+input double Pct_Riesgo_Cuenta  = 1.0;   // Porcentaje de riesgo por operacion (% del Balance)
+input double Lote_Fijo          = 0.10;  // Lotaje fijo si Usar_Riesgo_Dinamico = false
 input double SL_ATR          = 2.5;     // Stop Loss = ATR x esto (Ajustado por perfil)
 input double TP_R            = 2.5;     // Take Profit = SL x esto (Risk:Reward Ratio)
 input int    ATR_Periodo     = 14;      // Periodo ATR
@@ -163,6 +165,35 @@ void ApplyPairOptimizationProfile()
       g_sl_atr = 2.5; g_tp_r = 3.0; g_usar_breakeven = true; g_be_trigger_r = 2.0; g_orb_hora_inicio = 0;
       Print("[PROFILER] Perfil cargado para USDJPY: Multi-Strategy SL=2.5x TP=3.0x BE=2.0x");
    }
+}
+
+// Calculo de Lotaje basado en Riesgo de Cuenta y Distancia de Stop Loss
+double CalculateLotSize(double sl_distance)
+{
+   if(!Usar_Riesgo_Dinamico) return Lote_Fijo;
+   if(sl_distance <= 0) return Lote_Fijo;
+
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskUSD = balance * (Pct_Riesgo_Cuenta / 100.0);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+
+   if(tickSize <= 0 || tickValue <= 0) return Lote_Fijo;
+
+   double slTicks = sl_distance / tickSize;
+   double riskPerLot = slTicks * tickValue;
+
+   if(riskPerLot <= 0) return Lote_Fijo;
+
+   double rawLot = riskUSD / riskPerLot;
+   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double stepLot= SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+
+   double lot = MathFloor(rawLot / stepLot) * stepLot;
+   lot = MathMax(minLot, MathMin(maxLot, lot));
+
+   return NormalizeDouble(lot, 2);
 }
 
 //====================== UTILIDADES Y PIP CONVERSION =================
@@ -385,15 +416,17 @@ void OpenTrade(long magic,ENUM_ORDER_TYPE type,string estrategia)
    double tp=(type==ORDER_TYPE_BUY)? price+tpDist : price-tpDist;
    sl=NormalizeDouble(sl,_Digits); tp=NormalizeDouble(tp,_Digits);
 
+   double tradeLot = CalculateLotSize(slDist);
+
    trade.SetExpertMagicNumber(magic);
    trade.SetDeviationInPoints(Desviacion);
-   bool ok=(type==ORDER_TYPE_BUY)? trade.Buy(Lote,_Symbol,price,sl,tp,estrategia)
-                                  : trade.Sell(Lote,_Symbol,price,sl,tp,estrategia);
+   bool ok=(type==ORDER_TYPE_BUY)? trade.Buy(tradeLot,_Symbol,price,sl,tp,estrategia)
+                                  : trade.Sell(tradeLot,_Symbol,price,sl,tp,estrategia);
    if(ok)
    {
       long posid=0; ulong dTk=trade.ResultDeal();
       if(dTk>0 && HistoryDealSelect(dTk)) posid=HistoryDealGetInteger(dTk,DEAL_POSITION_ID);
-      LogOpen(estrategia,type,price,Lote,sl,tp,atr,slDist,posid);
+      LogOpen(estrategia,type,price,tradeLot,sl,tp,atr,slDist,posid);
    }
    else PrintFormat("[%s] Fallo apertura. Retcode: %d", estrategia, trade.ResultRetcode());
 }
@@ -575,7 +608,7 @@ void ShowPanel()
    string d1Str = (d1Trend == 1) ? "ALCISTA" : ((d1Trend == -1) ? "BAJISTA" : "NEUTRAL");
    string h1Str = (h1Trend == 1) ? "ALCISTA" : ((h1Trend == -1) ? "BAJISTA" : "NEUTRAL");
 
-   string s="=== MULTI-ESTRATEGIA OPTIMIZADA "+_Symbol+" v2.10 ===\n";
+   string s="=== MULTI-ESTRATEGIA OPTIMIZADA "+_Symbol+" v2.20 ===\n";
    s+="Tendencia D1 (EMA "+(string)Daily_EMA_Fast+"/"+(string)Daily_EMA_Slow+"): " + d1Str + "\n";
    s+="Tendencia H1 (EMA "+(string)H1_EMA_Fast+"/"+(string)H1_EMA_Slow+"): " + h1Str + "\n";
    s+="PnL Hoy: $" + DoubleToString(dailyPnL, 2) + (CircuitBreakerTriggered() ? " [CIRCUIT BREAKER ACTIVADO]" : "") + "\n\n";
@@ -583,7 +616,8 @@ void ShowPanel()
    s+=LineaEstrategia("2 ORB",     g_usar_orb,     MagORB());
    s+=LineaEstrategia("3 MOMENTUM",g_usar_momentum,MagMom());
    s+=LineaEstrategia("4 PULLBACK",g_usar_pullback,MagPB());
-   s+="\nLote "+DoubleToString(Lote,2)+" | SL "+DoubleToString(g_sl_atr,1)+"xATR | TP "+DoubleToString(g_tp_r,1)+"xSL\n";
+   s+="\nGestión de Riesgo: " + (Usar_Riesgo_Dinamico ? DoubleToString(Pct_Riesgo_Cuenta,1)+"% / Op" : "Lote Fijo "+DoubleToString(Lote_Fijo,2)) + "\n";
+   s+="SL "+DoubleToString(g_sl_atr,1)+"xATR | TP "+DoubleToString(g_tp_r,1)+"xSL\n";
    s+="Break-Even Trigger: "+DoubleToString(g_be_trigger_r,1)+"xSL | Lock: "+DoubleToString(BE_Lock_Pips,1)+" pips\n";
    Comment(s);
 }
