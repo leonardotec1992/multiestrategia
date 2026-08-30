@@ -180,7 +180,6 @@ def run_backtest(pair, use_dynamic_risk=True, risk_pct=0.01, fixed_lot=0.10, ini
         buy_ok = (h1_trend == 1) and (not use_daily or daily_trend == 1)
         sell_ok = (h1_trend == -1) and (not use_daily or daily_trend == -1)
 
-        # Dynamic risk calculation helper
         def calc_units(sl_distance):
             if not use_dynamic_risk:
                 return fixed_lot * cfg['lot_units']

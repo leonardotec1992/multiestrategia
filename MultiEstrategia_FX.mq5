@@ -4,10 +4,11 @@
 //|  EUR/USD | GBP/USD | USD/CAD | USD/JPY                             |
 //|  Auto-detecta par, ajusta pips/puntos (3 y 5 digitos),            |
 //|  aplica filtro de tendencia diaria (D1) y H1, y adapta perfiles  |
-//|  optimizados auditados desde 2020 a la fecha.                     |
+//|  optimizados (London Breakout para GBPUSD, Tokyo Breakout para    |
+//|  USDJPY, Donchian para EURUSD, EMA Pullback para USDCAD).        |
 //+------------------------------------------------------------------+
 #property copyright "MultiEstrategia FX Optimizado"
-#property version   "2.20"
+#property version   "2.30"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -48,10 +49,10 @@ input string _t1 = "===== 1) TENDENCIA (Donchian Breakout) =====";
 input bool   Usar_Trend      = true;
 input int    Trend_Donchian  = 20;      // Periodo Canal Donchian (velas)
 
-input string _t2 = "===== 2) ORB (Rango de Apertura) =====";
+input string _t2 = "===== 2) ORB / RANGO ASIATICO (Breakout) =====";
 input bool   Usar_ORB        = true;
-input int    ORB_Hora_Inicio = 8;       // Hora inicio sesion (0=Tokyo, 8=Londres, 13=NY)
-input int    ORB_Rango_Min   = 60;      // Duracion rango de apertura (minutos)
+input int    ORB_Hora_Inicio = 0;       // Hora inicio rango asiatico (00:00 GMT)
+input int    ORB_Rango_Min   = 480;     // Duracion del rango asiatico (480 min = 8 horas para GBPUSD)
 input double ORB_Buffer_Pips = 1.0;     // Pips extra de filtro de ruptura
 input int    ORB_Max_Horas   = 12;      // Ventana max de operacion tras el rango
 
@@ -87,7 +88,7 @@ bool   g_usar_trend, g_usar_orb, g_usar_momentum, g_usar_pullback;
 double g_sl_atr, g_tp_r;
 bool   g_usar_breakeven;
 double g_be_trigger_r;
-int    g_orb_hora_inicio;
+int    g_orb_hora_inicio, g_orb_rango_min;
 
 // Estado ORB
 int    g_orbDay=-1;
@@ -135,6 +136,7 @@ void ApplyPairOptimizationProfile()
    g_usar_breakeven  = Usar_BreakEven;
    g_be_trigger_r    = BE_Trigger_R;
    g_orb_hora_inicio = ORB_Hora_Inicio;
+   g_orb_rango_min   = ORB_Rango_Min;
 
    if(!Auto_Perfil_Par) return;
 
@@ -149,21 +151,25 @@ void ApplyPairOptimizationProfile()
    }
    else if(StringFind(sym, "GBPUSD") >= 0)
    {
-      g_usar_trend = true; g_usar_orb = false; g_usar_momentum = false; g_usar_pullback = false;
-      g_sl_atr = 3.0; g_tp_r = 2.5; g_usar_breakeven = true; g_be_trigger_r = 1.0;
-      Print("[PROFILER] Perfil cargado para GBPUSD: Donchian Trend SL=3.0x TP=2.5x BE=1.0x");
+      // London Asian-Range Breakout Strategy
+      g_usar_trend = false; g_usar_orb = true; g_usar_momentum = false; g_usar_pullback = false;
+      g_orb_hora_inicio = 0; g_orb_rango_min = 480; // 00:00 - 08:00 Asian Range
+      g_sl_atr = 2.5; g_tp_r = 2.5; g_usar_breakeven = true; g_be_trigger_r = 1.0;
+      Print("[PROFILER] Perfil cargado para GBPUSD: London Asian-Range Breakout (00:00-08:00) SL=2.5x TP=2.5x");
    }
    else if(StringFind(sym, "USDCAD") >= 0)
    {
       g_usar_trend = false; g_usar_orb = false; g_usar_momentum = false; g_usar_pullback = true;
-      g_sl_atr = 2.5; g_tp_r = 2.5; g_usar_breakeven = true; g_be_trigger_r = 1.5; g_orb_hora_inicio = 13;
+      g_sl_atr = 2.5; g_tp_r = 2.5; g_usar_breakeven = true; g_be_trigger_r = 1.5;
       Print("[PROFILER] Perfil cargado para USDCAD: EMA Pullback SL=2.5x TP=2.5x BE=1.5x");
    }
    else if(StringFind(sym, "USDJPY") >= 0)
    {
+      // Tokyo Asian Session Breakout Strategy
       g_usar_trend = true; g_usar_orb = true; g_usar_momentum = false; g_usar_pullback = true;
-      g_sl_atr = 2.5; g_tp_r = 3.0; g_usar_breakeven = true; g_be_trigger_r = 2.0; g_orb_hora_inicio = 0;
-      Print("[PROFILER] Perfil cargado para USDJPY: Multi-Strategy SL=2.5x TP=3.0x BE=2.0x");
+      g_orb_hora_inicio = 0; g_orb_rango_min = 360; // 00:00 - 06:00 Tokyo Range
+      g_sl_atr = 2.5; g_tp_r = 3.0; g_usar_breakeven = true; g_be_trigger_r = 2.0;
+      Print("[PROFILER] Perfil cargado para USDJPY: Tokyo Session Breakout + Pullback SL=2.5x TP=3.0x");
    }
 }
 
@@ -447,7 +453,7 @@ void CheckTrend()
       OpenTrade(MagTrend(),ORDER_TYPE_SELL,"TREND");
 }
 
-// 2) ORB: Rango de Apertura
+// 2) ORB / RANGO ASIATICO (London Breakout para GBPUSD, Tokyo Breakout para USDJPY)
 void ORBTick()
 {
    if(!g_usar_orb) return;
@@ -456,7 +462,7 @@ void ORBTick()
    { g_orbDay=st.day_of_year; g_orbHi=-1.0; g_orbLo=DBL_MAX; g_orbTraded=false; }
 
    int mins=st.hour*60+st.min;
-   int wStart=g_orb_hora_inicio*60, wEnd=wStart+ORB_Rango_Min;
+   int wStart=g_orb_hora_inicio*60, wEnd=wStart+g_orb_rango_min;
    int wLimit=wEnd+ORB_Max_Horas*60;
 
    double ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK), bid=SymbolInfoDouble(_Symbol,SYMBOL_BID);
@@ -608,12 +614,12 @@ void ShowPanel()
    string d1Str = (d1Trend == 1) ? "ALCISTA" : ((d1Trend == -1) ? "BAJISTA" : "NEUTRAL");
    string h1Str = (h1Trend == 1) ? "ALCISTA" : ((h1Trend == -1) ? "BAJISTA" : "NEUTRAL");
 
-   string s="=== MULTI-ESTRATEGIA OPTIMIZADA "+_Symbol+" v2.20 ===\n";
+   string s="=== MULTI-ESTRATEGIA OPTIMIZADA "+_Symbol+" v2.30 ===\n";
    s+="Tendencia D1 (EMA "+(string)Daily_EMA_Fast+"/"+(string)Daily_EMA_Slow+"): " + d1Str + "\n";
    s+="Tendencia H1 (EMA "+(string)H1_EMA_Fast+"/"+(string)H1_EMA_Slow+"): " + h1Str + "\n";
    s+="PnL Hoy: $" + DoubleToString(dailyPnL, 2) + (CircuitBreakerTriggered() ? " [CIRCUIT BREAKER ACTIVADO]" : "") + "\n\n";
    s+=LineaEstrategia("1 TREND",   g_usar_trend,   MagTrend());
-   s+=LineaEstrategia("2 ORB",     g_usar_orb,     MagORB());
+   s+=LineaEstrategia("2 ORB/Breakout", g_usar_orb, MagORB());
    s+=LineaEstrategia("3 MOMENTUM",g_usar_momentum,MagMom());
    s+=LineaEstrategia("4 PULLBACK",g_usar_pullback,MagPB());
    s+="\nGestión de Riesgo: " + (Usar_Riesgo_Dinamico ? DoubleToString(Pct_Riesgo_Cuenta,1)+"% / Op" : "Lote Fijo "+DoubleToString(Lote_Fijo,2)) + "\n";
